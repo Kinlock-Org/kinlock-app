@@ -119,18 +119,69 @@ export async function removeClaimLink(store: KeyValueStore, lockId: string): Pro
   await writeJson(store, STORAGE_KEY, remaining);
 }
 
+async function sha256Hex(payload: string): Promise<string> {
+  const bytes = new TextEncoder().encode(payload);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const ExportEnvelopeSchema = z.object({
+  kind: z.literal("kinlock-claim-links"),
+  version: z.literal(1),
+  exportedAt: z.string(),
+  links: Saved,
+  integrity: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+});
+
 /** The export file's contents: the sender keeps this file; it is never uploaded. */
 export async function exportClaimLinks(store: KeyValueStore, now = new Date()): Promise<string> {
-  return `${JSON.stringify(
-    {
-      kind: "kinlock-claim-links",
-      version: 1,
-      exportedAt: now.toISOString(),
-      links: await listClaimLinks(store, now),
-    },
-    null,
-    2,
-  )}\n`;
+  const body = {
+    kind: "kinlock-claim-links" as const,
+    version: 1 as const,
+    exportedAt: now.toISOString(),
+    links: await listClaimLinks(store, now),
+  };
+  const integrity = `sha256:${await sha256Hex(JSON.stringify(body))}`;
+  return `${JSON.stringify({ ...body, integrity }, null, 2)}\n`;
+}
+
+/** Verify envelope version + SHA-256 integrity before importing claim links into browser storage. */
+export async function importClaimLinks(
+  store: KeyValueStore,
+  rawJson: string,
+  now = new Date(),
+): Promise<{ imported: number; ok: boolean; error?: string }> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawJson);
+  } catch {
+    return { imported: 0, ok: false, error: "INVALID_JSON" };
+  }
+  const parsed = ExportEnvelopeSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { imported: 0, ok: false, error: "INVALID_ENVELOPE" };
+  }
+  const { integrity, ...body } = parsed.data;
+  const expected = `sha256:${await sha256Hex(JSON.stringify(body))}`;
+  if (integrity !== expected) {
+    return { imported: 0, ok: false, error: "INTEGRITY_MISMATCH" };
+  }
+  const existing = await listClaimLinks(store, now);
+  const byId = new Map(existing.map((l) => [l.lockId, l]));
+  let imported = 0;
+  for (const link of body.links) {
+    if (!isFresh(link.savedAt, now)) continue;
+    try {
+      if (parseClaimLink(link.url).lockId.toString() !== link.lockId) continue;
+    } catch {
+      continue;
+    }
+    byId.set(link.lockId, link);
+    imported += 1;
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => (a.savedAt < b.savedAt ? 1 : -1));
+  const ok = await writeJson(store, STORAGE_KEY, merged);
+  return { imported: ok ? imported : 0, ok, error: ok ? undefined : "STORAGE_WRITE_FAILED" };
 }
 
 export interface PendingSubmission {
